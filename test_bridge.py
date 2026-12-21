@@ -27,7 +27,8 @@ class Frames:
     """Captures what the bridge sends to the service."""
     def __enter__(self):
         self.raw = io.BytesIO()
-        self.patch = mock.patch.object(bridge.sys, "stdout", mock.Mock(buffer=self.raw))
+        self.stdout = io.TextIOWrapper(self.raw)
+        self.patch = mock.patch.object(bridge.sys, "stdout", self.stdout)
         self.patch.start()
         return self
 
