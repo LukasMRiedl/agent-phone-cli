@@ -3,7 +3,7 @@
 stdin/stdout carry frames: 1 byte kind, 4 bytes big-endian length, payload.
   'A' audio: PCM16 LE, 16 kHz mono. Audio for the call is sent in whole 60 ms frames.
   'E' event (JSON). Service -> bridge: answered, ended. Bridge -> service: ready, failed, flush, hangup.
-Configuration is read from config.json and persona.md in $WHATSAPP_GEMINI_LIVE_HOME.
+Configuration is read from config.json and persona.md in $WHATSAPP_GEMINI_LIVE_HOME; --check only checks it.
 With --dry-run (simulate.py) nothing is saved and notify_command is not run.
 """
 import argparse
@@ -22,6 +22,7 @@ import numpy as np
 import soxr
 from google import genai
 from google.genai import types
+from websockets.exceptions import ConnectionClosed
 
 STATE = Path(os.environ.get("WHATSAPP_GEMINI_LIVE_HOME") or Path.home() / ".whatsapp-gemini-live")
 
@@ -32,6 +33,7 @@ ASK_PATIENCE = 7               # seconds before a lookup answers "still running"
 ASK_TIMEOUT = 240
 WRAP_UP_AT = 14 * 60           # seconds after pickup: ask the voice to finish
 HANG_UP_AT = 15 * 60 + 30
+HANG_UP_QUIET = 6              # seconds without audio after hang_up
 SILENCE_AT = 3 * 60            # seconds without the user speaking (and no running lookup): ask if they are there
 SILENCE_GRACE = 30             # then hang up
 
@@ -60,6 +62,12 @@ def outcome(text):
 
 def load_config():
     config = json.loads((STATE / "config.json").read_text(encoding="utf-8"))
+    known = {"phone": "", **DEFAULTS}
+    for key, value in config.items():
+        if key not in known:
+            raise ValueError(f'config.json: unknown key "{key}"')
+        if type(value) is not type(known[key]):
+            raise ValueError(f'config.json: "{key}" must be a {"list" if known[key] == [] else "text"}')
     config = {**DEFAULTS, **config}
     config["name"] = config["name"] or "the user"
     return config
@@ -134,7 +142,13 @@ def past_calls():
         lines = (STATE / "calls.jsonl").read_text(encoding="utf-8").splitlines()
     except FileNotFoundError:
         return []
-    return [json.loads(line) for line in lines if line.strip()]
+    calls = []
+    for number, line in enumerate(lines, 1):
+        try:
+            calls.append(json.loads(line))
+        except ValueError:  # e.g. cut off by a crash
+            log(f"calls.jsonl: skipping damaged line {number}")
+    return calls
 
 
 def persona():
@@ -211,7 +225,8 @@ class Call:
         self.actions = []             # look_up / do_action calls
         self.tasks = set()
         self.agent_lock = asyncio.Lock()
-        self.ending = False
+        self.ending = None            # the hang_up call being carried out
+        self.last_audio = 0.0         # monotonic time of Gemini's last audio
         self.timers = []
         self.user_spoke = 0.0         # monotonic time of the user's last transcribed speech
         self.carry = b""
@@ -241,6 +256,7 @@ class Call:
     # ----- audio to the call -----
 
     def play(self, pcm24):
+        self.last_audio = time.monotonic()
         if self.resampler is None:
             self.resampler = soxr.ResampleStream(24000, 16000, 1, dtype="int16")
         self.carry += self.resampler.resample_chunk(np.frombuffer(pcm24, dtype="<i2")).astype("<i2").tobytes()
@@ -319,6 +335,13 @@ class Call:
                     continue
                 if sc.interrupted:
                     self.interrupted()
+                    if self.ending:  # the user has more to say: stay on the line
+                        fc, self.ending = self.ending, None
+                        # Not awaited: after a dropped connection only this loop's end brings the next one.
+                        self.timers.append(asyncio.create_task(self.respond(
+                            fc, {"status": f"not hung up, {self.name} kept talking",
+                                 "hint": "Listen and answer. Call hang_up again after the next goodbye."},
+                            types.FunctionResponseScheduling.SILENT)))
                 if sc.model_turn:
                     for part in sc.model_turn.parts or []:
                         if part.inline_data and part.inline_data.data:
@@ -349,6 +372,9 @@ class Call:
                     over = asyncio.create_task(self.over.wait())
                     done, _ = await asyncio.wait({receiver, over}, return_when=asyncio.FIRST_COMPLETED)
                     over.cancel()
+                    # Out of use before it closes: everything sent from here on waits for the next one.
+                    self.connected.clear()
+                    self.session = None
                     if receiver in done:
                         if receiver.exception():
                             raise receiver.exception()
@@ -377,30 +403,48 @@ class Call:
                 task.cancel()
         return None if self.over.is_set() else self.session
 
+    async def deliver(self, send):
+        """Runs send(session), again on the next connection if this one breaks meanwhile."""
+        while session := await self.live():
+            try:
+                return await send(session)
+            except ConnectionClosed:
+                while self.session is session and not self.over.is_set():
+                    await asyncio.sleep(0.05)
+
     async def say(self, text):
         """A bracketed hint as user turn (gemini-live-1 accepts only role "user" in client content)."""
-        if session := await self.live():
-            await session.send_client_content(
-                turns=types.Content(role="user", parts=[types.Part(text=text)]), turn_complete=True)
+        await self.deliver(lambda session: session.send_client_content(
+            turns=types.Content(role="user", parts=[types.Part(text=text)]), turn_complete=True))
 
     # ----- tools -----
 
     def on_tool(self, fc):
-        if fc.name == "hang_up":
-            self.ending = True
-            asyncio.get_running_loop().call_later(6, lambda: event("hangup"))
+        name = (fc.name or "").rpartition(":")[2]  # Gemini sometimes says default_api:hang_up
+        if name == "hang_up":
+            # Gemini often calls this in the middle of its goodbye; turn_complete then ends the call.
+            self.ending = fc
+            self.timers.append(asyncio.create_task(self.hang_up_when_quiet(fc)))
             return
-        if fc.name not in ("look_up", "do_action"):
+        if name not in ("look_up", "do_action"):
             log(f"unknown tool {fc.name}")
             return
-        task = asyncio.create_task(self.ask(fc))
+        task = asyncio.create_task(self.ask(fc, name))
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
 
-    async def respond(self, fc, response):
-        if session := await self.live():
-            await session.send_tool_response(function_responses=[types.FunctionResponse(
-                id=fc.id, name=fc.name, response=response, scheduling=types.FunctionResponseScheduling.WHEN_IDLE)])
+    async def hang_up_when_quiet(self, fc):
+        """Fallback in case no turn_complete follows hang_up."""
+        started = time.monotonic()
+        while self.ending is fc:
+            if time.monotonic() - max(started, self.last_audio) > HANG_UP_QUIET:
+                event("hangup")
+                return
+            await asyncio.sleep(0.5)
+
+    async def respond(self, fc, response, scheduling=types.FunctionResponseScheduling.WHEN_IDLE):
+        await self.deliver(lambda session: session.send_tool_response(function_responses=[types.FunctionResponse(
+            id=fc.id, name=fc.name, response=response, scheduling=scheduling)]))
 
     def agent_prompt(self, action, request):
         if action:
@@ -426,10 +470,10 @@ class Call:
         async with self.agent_lock:
             return await run_command(self.config["agent_command"], self.agent_prompt(action, request), ASK_TIMEOUT)
 
-    async def ask(self, fc):
-        action = fc.name == "do_action"
+    async def ask(self, fc, name):
+        action = name == "do_action"
         a = fc.args or {}
-        entry = {"tool": fc.name, "request": str(a.get("task" if action else "question") or ""), "result": None}
+        entry = {"tool": name, "request": str(a.get("task" if action else "question") or ""), "result": None}
         self.actions.append(entry)
         work = asyncio.create_task(self.ask_agent(action, entry["request"]))
         done, _ = await asyncio.wait({work}, timeout=ASK_PATIENCE)
@@ -464,10 +508,14 @@ class Call:
                 kind, size = struct.unpack(">cI", await reader.readexactly(5))
                 payload = await reader.readexactly(size)
                 if kind == b"A":
-                    if self.session is not None and self.answered_at is not None:
-                        for i in range(0, len(payload), CHUNK_BYTES):
-                            await self.session.send_realtime_input(
-                                audio=types.Blob(data=payload[i:i + CHUNK_BYTES], mime_type="audio/pcm;rate=16000"))
+                    session = self.session
+                    if session is not None and self.answered_at is not None:
+                        try:
+                            for i in range(0, len(payload), CHUNK_BYTES):
+                                await session.send_realtime_input(
+                                    audio=types.Blob(data=payload[i:i + CHUNK_BYTES], mime_type="audio/pcm;rate=16000"))
+                        except ConnectionClosed:
+                            pass  # gemini() reconnects; this moment of audio is lost
                     continue
                 msg = json.loads(payload)
                 if msg["event"] == "answered":
@@ -605,4 +653,10 @@ async def main():
 
 if __name__ == "__main__":
     os.umask(0o077)
-    asyncio.run(main())
+    if sys.argv[1:] == ["--check"]:
+        try:
+            load_config()
+        except (OSError, ValueError) as exc:
+            sys.exit(str(exc))
+    else:
+        asyncio.run(main())

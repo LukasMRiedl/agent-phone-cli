@@ -4,6 +4,6 @@
   "assistant_name": "Hermes",
   "language": "en-US",
   "agent_command": "hermes chat -Q --oneshot --source tool --query-file -",
-  "context_command": "cat ~/.hermes/SOUL.md ~/.hermes/memories/USER.md ~/.hermes/memories/MEMORY.md",
+  "context_command": "cat ~/.hermes/SOUL.md ~/.hermes/memories/USER.md ~/.hermes/memories/MEMORY.md 2>/dev/null || true",
   "notify_command": "hermes send -t telegram -q -f -"
 }

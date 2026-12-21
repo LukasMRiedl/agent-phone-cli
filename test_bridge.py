@@ -15,6 +15,7 @@ import numpy as np
 
 import bridge
 from google.genai import types
+from websockets.exceptions import ConnectionClosedOK
 
 
 def make_call(**config):
@@ -98,7 +99,10 @@ class BridgeTest(unittest.TestCase):
         call = make_call(agent_command=command)
         call.respond, call.say = mock.AsyncMock(), mock.AsyncMock()
         with mock.patch.object(bridge, "ASK_PATIENCE", patience):
-            asyncio.run(call.ask(types.FunctionCall(id="1", name=name, args=args)))
+            async def scenario():
+                call.on_tool(types.FunctionCall(id="1", name=name, args=args))
+                await asyncio.gather(*call.tasks)
+            asyncio.run(scenario())
         return call
 
     def test_action_reports_status(self):
@@ -122,6 +126,132 @@ class BridgeTest(unittest.TestCase):
         self.assertIn("a -> b", prompt)
         self.assertIn("Dentist on Friday.", prompt)
         self.assertNotIn("c ->", prompt)
+
+    def hang_up(self, *contents, quiet=60):
+        """Events after Gemini calls hang_up and then sends `contents`."""
+        async def scenario():
+            call = make_call()
+            call.respond = mock.AsyncMock()
+
+            async def turn():
+                yield types.LiveServerMessage(tool_call=types.LiveServerToolCall(
+                    function_calls=[types.FunctionCall(id="1", name="hang_up")]))
+                await asyncio.sleep(0.1)
+                for content in contents:
+                    yield types.LiveServerMessage(server_content=types.LiveServerContent(**content))
+
+            async def nothing():
+                return
+                yield
+            await call.receive(mock.Mock(receive=mock.Mock(side_effect=[turn(), nothing()])))
+            await asyncio.sleep(0.6)
+            for timer in call.timers:
+                timer.cancel()
+            return call
+        with Frames() as frames, mock.patch.object(bridge, "HANG_UP_QUIET", quiet):
+            call = asyncio.run(scenario())
+        return call, [json.loads(data)["event"] for _, data in frames.read()]
+
+    def test_hang_up_after_the_goodbye(self):
+        self.assertEqual(self.hang_up({"turn_complete": True})[1], ["hangup"])
+
+    def test_hang_up_without_turn_complete(self):
+        self.assertEqual(self.hang_up(quiet=0.3)[1], ["hangup"])
+
+    def test_interrupting_the_goodbye_keeps_the_call(self):
+        call, events = self.hang_up({"interrupted": True}, {"turn_complete": True}, quiet=0.3)
+        self.assertEqual(events, ["flush"])
+        self.assertIn("not hung up", call.respond.await_args.args[1]["status"])
+
+    def test_tool_names_may_carry_a_prefix(self):
+        """Gemini sometimes calls default_api:hang_up instead of hang_up."""
+        async def scenario():
+            call = make_call()
+            call.on_tool(types.FunctionCall(id="1", name="default_api:hang_up"))
+            call.timers[0].cancel()
+            return call.ending
+        self.assertIsNotNone(asyncio.run(scenario()))
+        call = self.ask("echo 'DONE: set'", "default_api:do_action", {"task": "remind me"})
+        self.assertEqual(call.respond.await_args.args[1], {"status": "done", "result": "set"})
+
+    def test_result_survives_a_reconnect(self):
+        async def scenario():
+            call = make_call()
+            old, new = mock.Mock(), mock.Mock()
+            old.send_tool_response = mock.AsyncMock(side_effect=ConnectionClosedOK(None, None))
+            new.send_tool_response = mock.AsyncMock()
+            call.session = old
+            call.connected.set()
+            sending = asyncio.create_task(call.respond(types.FunctionCall(id="1", name="look_up"), {"result": "42"}))
+            await asyncio.sleep(0.05)
+            call.connected.clear()
+            call.session = new
+            call.connected.set()
+            await asyncio.wait_for(sending, 2)
+            return new.send_tool_response
+        asyncio.run(scenario()).assert_awaited_once()
+
+    def test_caller_audio_during_a_reconnect_does_not_end_the_call(self):
+        async def scenario():
+            call = make_call()
+            call.answered_at = call.started
+            call.session = mock.Mock(send_realtime_input=mock.AsyncMock(side_effect=ConnectionClosedOK(None, None)))
+            read, write = os.pipe()
+            for kind, data in ((b"A", bytes(bridge.FRAME_BYTES)), (b"E", b'{"event": "ended", "reason": "hung up"}')):
+                os.write(write, struct.pack(">cI", kind, len(data)) + data)
+            with os.fdopen(read, "rb") as stdin, mock.patch.object(bridge.sys, "stdin", stdin):
+                await call.from_service()
+            os.close(write)
+            return call.end_reason
+        self.assertEqual(asyncio.run(scenario()), "hung up")
+
+    def test_session_is_out_of_use_before_it_closes(self):
+        seen = []
+
+        class Connection:
+            async def __aenter__(self):
+                return mock.Mock()
+
+            async def __aexit__(self, *exc):
+                seen.append((call.session, call.connected.is_set()))
+                call.over.set()
+
+        async def scenario():
+            call.client = mock.Mock()
+            call.client.aio.live.connect.return_value = Connection()
+            call.receive = mock.AsyncMock()  # returns at once, as after go_away
+            await call.gemini()
+        call = make_call()
+        with Frames():
+            asyncio.run(scenario())
+        self.assertEqual(seen, [(None, False)])
+
+    def test_damaged_call_log_is_skipped(self):
+        (self.state / "calls.jsonl").write_text('{"start": "2026-01-01T10:00", "note": "ok"}\n{"start": "20', encoding="utf-8")
+        self.assertEqual([c["note"] for c in bridge.past_calls()], ["ok"])
+
+    def test_config_is_checked(self):
+        def load(**config):
+            (self.state / "config.json").write_text(json.dumps({"phone": "+15551234567", **config}), encoding="utf-8")
+            return bridge.load_config()
+        self.assertEqual(load(language="de-DE")["language"], "de-DE")
+        with self.assertRaisesRegex(ValueError, "agent_comand"):
+            load(agent_comand="cat")
+        with self.assertRaisesRegex(ValueError, "vocabulary"):
+            load(vocabulary="Nova")
+
+    def test_example_configs_are_valid(self):
+        root = Path(__file__).parent
+        for path in [root / "config.example.json", *root.glob("examples/*/config.json")]:
+            (self.state / "config.json").write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
+            bridge.load_config()
+
+    def test_hermes_example_works_with_a_missing_memory_file(self):
+        example = json.loads((Path(__file__).parent / "examples/hermes/config.json").read_text(encoding="utf-8"))
+        (self.state / ".hermes").mkdir()
+        (self.state / ".hermes/SOUL.md").write_text("Kind.", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"HOME": str(self.state)}):
+            self.assertEqual(asyncio.run(bridge.run_command(example["context_command"], "", 5)), "Kind.")
 
     def test_finish_saves_and_notifies(self):
         out = self.state / "notified"

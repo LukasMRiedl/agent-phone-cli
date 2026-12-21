@@ -3,6 +3,6 @@
   "name": "Alex",
   "assistant_name": "Claude",
   "language": "en-US",
-  "agent_command": "cd ~/assistant && claude -p --allowedTools Read,Glob,Grep,WebSearch",
+  "agent_command": "cd ~/assistant && claude -p --tools Read,Glob,Grep,WebSearch --allowedTools Read,Glob,Grep,WebSearch --strict-mcp-config",
   "context_command": "cat ~/assistant/CLAUDE.md"
 }

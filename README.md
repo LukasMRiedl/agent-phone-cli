@@ -127,14 +127,14 @@ The commands run in `sh`. Restart the service after changing `phone` or `notify_
 
 ```json
 "agent_command": "hermes chat -Q --oneshot --source tool --query-file -",
-"context_command": "cat ~/.hermes/SOUL.md ~/.hermes/memories/USER.md ~/.hermes/memories/MEMORY.md",
+"context_command": "cat ~/.hermes/SOUL.md ~/.hermes/memories/USER.md ~/.hermes/memories/MEMORY.md 2>/dev/null || true",
 "notify_command": "hermes send -t telegram -q -f -"
 ```
 
 **Claude Code** ([full example](examples/claude-code/config.json)), here limited to reading files and searching the web:
 
 ```json
-"agent_command": "cd ~/assistant && claude -p --allowedTools Read,Glob,Grep,WebSearch"
+"agent_command": "cd ~/assistant && claude -p --tools Read,Glob,Grep,WebSearch --allowedTools Read,Glob,Grep,WebSearch --strict-mcp-config"
 ```
 
 ### Let the agent call you
