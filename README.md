@@ -20,7 +20,7 @@ Connect any command-line AI agent, such as [Hermes Agent](https://hermes-agent.n
 
 ## Status
 
-This is the generalized version of a private assistant that held its first real calls this way in December 2026. The generalized version is covered by unit tests and has been run end to end against Gemini Live with the simulator below. **It has not placed a real WhatsApp call yet.** If you try it, please [open an issue](https://github.com/LukasMRiedl/whatsapp-gemini-live/issues) and say how it went.
+This is the generalized version of a private assistant that held its first real calls this way in December 2026. The generalized version is covered by unit tests and has been run end to end against Gemini Live with the simulator below. It has also placed a real outgoing WhatsApp call that was answered, with audio in both directions. **Not yet confirmed on a real call:** incoming calls, interrupting the voice, lookups and actions. If you try it, please [open an issue](https://github.com/LukasMRiedl/whatsapp-gemini-live/issues) and say how it went.
 
 ## How it works
 
