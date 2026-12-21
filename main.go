@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -42,7 +43,7 @@ const (
 	callLimit      = 17 * time.Minute // the bridge winds down at 14 and hangs up at 15:30
 )
 
-// config holds the fields of config.json the service needs; bridge.py reads the rest.
+// config holds the fields of config.json the service needs; bridge.py reads and checks all of them.
 type config struct {
 	Phone         string `json:"phone"`
 	NotifyCommand string `json:"notify_command"`
@@ -152,12 +153,16 @@ func openDevice(ctx context.Context, home string) (*sqlstore.Container, *store.D
 	return db, dev, nil
 }
 
-func useLatestVersion(ctx context.Context) {
-	if version, err := wa.GetLatestVersion(ctx, nil); err == nil {
-		store.SetWAVersion(*version)
-	} else {
+// useLatestVersion announces the current WhatsApp Web version and reports whether that is a change.
+func useLatestVersion(ctx context.Context) bool {
+	version, err := wa.GetLatestVersion(ctx, nil)
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "WhatsApp version check failed:", err)
+		return false
 	}
+	changed := *version != store.GetWAVersion()
+	store.SetWAVersion(*version)
+	return changed
 }
 
 // ---------- pairing ----------
@@ -251,6 +256,7 @@ type service struct {
 	calls *mc.Client
 
 	mu       sync.Mutex
+	owner    []types.JID // WhatsApp's ids for cfg.Phone, once looked up
 	busy     bool
 	problem  string // blocks calls until WhatsApp is linked and connected again
 	warned   string
@@ -265,6 +271,9 @@ func serve(home string) error {
 	}
 	if os.Getenv("GEMINI_API_KEY") == "" {
 		return errors.New("GEMINI_API_KEY is not set")
+	}
+	if err := checkBridge(); err != nil {
+		return err
 	}
 	lock, err := lockDevice(home)
 	if err != nil {
@@ -294,14 +303,12 @@ func serve(home string) error {
 	s := &service{cfg: cfg, conn: "connecting"}
 	s.wa = wa.NewClient(dev, nil)
 	s.calls = mc.NewClient(s.wa)
+	if err := s.calls.HookError(); err != nil {
+		return fmt.Errorf("meowcaller does not work with this version of hypermeow: %w", err)
+	}
 	s.wa.AddEventHandler(s.onEvent)
 	s.calls.OnIncomingCall(s.onIncoming)
-	go func() {
-		for err := s.wa.Connect(); err != nil; err = s.wa.Connect() {
-			fmt.Fprintln(os.Stderr, "WhatsApp connect failed, retrying:", err)
-			time.Sleep(time.Minute)
-		}
-	}()
+	go s.connect()
 	defer s.wa.Disconnect()
 
 	for {
@@ -310,6 +317,13 @@ func serve(home string) error {
 			return err
 		}
 		go s.handle(conn)
+	}
+}
+
+func (s *service) connect() {
+	for err := s.wa.Connect(); err != nil; err = s.wa.Connect() {
+		fmt.Fprintln(os.Stderr, "WhatsApp connect failed, retrying:", err)
+		time.Sleep(time.Minute)
 	}
 }
 
@@ -380,17 +394,59 @@ func (s *service) onEvent(evt any) {
 	switch e := evt.(type) {
 	case *events.Connected:
 		s.setConn("connected")
+		go s.findOwner()
 	case *events.Disconnected:
 		s.setConn("disconnected, reconnecting")
 	case *events.LoggedOut:
 		s.fail(fmt.Sprintf("WhatsApp logged this device out (%v). Calls need a new pairing.", e.Reason))
 	case *events.ClientOutdated:
-		s.fail("WhatsApp reports an outdated client. Calls need an update of meowcaller and hypermeow.")
+		go s.renewVersion()
 	case *events.TemporaryBan:
 		s.fail(fmt.Sprintf("WhatsApp temporarily banned the account: %v", e))
 	case *events.StreamReplaced:
 		s.fail("Another session took over the WhatsApp connection. Restart the service.")
 	}
+}
+
+// renewVersion handles a connection refused as outdated, which happens to a service that has been
+// running for long: reconnect with the current version, or give up if that is what was refused.
+func (s *service) renewVersion() {
+	if !useLatestVersion(context.Background()) {
+		s.fail("WhatsApp reports an outdated client. Calls need an update of meowcaller and hypermeow.")
+		return
+	}
+	s.wa.Disconnect()
+	s.connect()
+}
+
+// findOwner looks up WhatsApp's own ids for the configured number: callers appear under a hidden id
+// (LID), and in some countries the number itself is written differently.
+func (s *service) findOwner() {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	found, err := s.wa.IsOnWhatsApp(ctx, []string{s.cfg.Phone})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "looking up the configured number failed:", err)
+		return
+	}
+	var owner []types.JID
+	for _, account := range found {
+		if !account.IsIn {
+			continue
+		}
+		for _, id := range []types.JID{account.JID, account.PhoneNumber} {
+			if !id.IsEmpty() {
+				owner = append(owner, id.ToNonAD())
+			}
+		}
+	}
+	if owner == nil {
+		fmt.Fprintln(os.Stderr, "the configured number is not on WhatsApp")
+		return
+	}
+	s.mu.Lock()
+	s.owner = owner
+	s.mu.Unlock()
 }
 
 func (s *service) setConn(state string) {
@@ -428,9 +484,15 @@ func (s *service) notify(text string) {
 
 // ---------- calls ----------
 
-// isOwner reports whether the peer is the configured number. WhatsApp may identify a caller
-// by a hidden id (LID), which the store maps to the phone number.
+// isOwner reports whether the peer is the configured number: by the ids findOwner has looked up, or
+// by the phone number the store knows for a hidden id (LID).
 func (s *service) isOwner(peer types.JID) bool {
+	s.mu.Lock()
+	known := slices.Contains(s.owner, peer.ToNonAD())
+	s.mu.Unlock()
+	if known {
+		return true
+	}
 	if peer.Server == types.HiddenUserServer {
 		pn, err := s.wa.Store.LIDs.GetPNForLID(context.Background(), peer)
 		if err != nil || pn.IsEmpty() {
@@ -441,10 +503,22 @@ func (s *service) isOwner(peer types.JID) bool {
 	return peer.Server == types.DefaultUserServer && "+"+peer.User == s.cfg.Phone
 }
 
+// refusal says why an incoming call must not be answered, or nothing if it may be.
+func (s *service) refusal(peer types.JID, group bool) string {
+	switch {
+	case group:
+		return "a group call: others could talk to the assistant"
+	case !s.isOwner(peer):
+		return "a call from another number"
+	}
+	return ""
+}
+
 func (s *service) onIncoming(call *mc.Call) {
-	if !s.isOwner(call.Peer()) {
+	_, group := call.GroupState()
+	if why := s.refusal(call.Peer(), group); why != "" {
 		call.Reject()
-		fmt.Fprintln(os.Stderr, "rejected a call from another number")
+		fmt.Fprintln(os.Stderr, "rejected", why)
 		return
 	}
 	s.mu.Lock()
@@ -493,8 +567,18 @@ func (s *service) outgoing(reason string) {
 	s.done(s.converse(call, b, false))
 }
 
+var errBridgeExited = errors.New("the connection to Gemini broke off")
+
+// ringingCall is what pickup needs of a meowcaller call.
+type ringingCall interface {
+	OnReady(func())
+	OnEnd(func(string))
+	Answer() error
+	Hangup() error
+}
+
 // pickup registers the end callback and waits until media flows (answering an incoming call first).
-func pickup(call *mc.Call, answer bool) (<-chan string, error) {
+func pickup(call ringingCall, answer bool, bridgeExited <-chan struct{}) (<-chan string, error) {
 	ready := make(chan struct{}, 1)
 	ended := make(chan string, 1)
 	call.OnReady(func() {
@@ -521,6 +605,9 @@ func pickup(call *mc.Call, answer bool) (<-chan string, error) {
 		return ended, nil
 	case reason := <-ended:
 		return nil, fmt.Errorf("not answered (%s)", reason)
+	case <-bridgeExited:
+		call.Hangup()
+		return nil, errBridgeExited
 	case <-timer.C:
 		call.Hangup()
 		return nil, errors.New("not answered")
@@ -529,9 +616,19 @@ func pickup(call *mc.Call, answer bool) (<-chan string, error) {
 
 // converse connects the call with the Gemini bridge until either side ends it.
 func (s *service) converse(call *mc.Call, b *bridge, answer bool) string {
-	ended, err := pickup(call, answer)
+	group := make(chan struct{}, 1)
+	call.OnGroupState(func(mc.GroupCallState) {
+		select {
+		case group <- struct{}{}:
+		default:
+		}
+	})
+	ended, err := pickup(call, answer, b.exited)
 	if err != nil {
 		b.end(err.Error())
+		if errors.Is(err, errBridgeExited) { // it can no longer write a note itself
+			go s.notify("Phone: The call did not work, " + err.Error() + " before it was answered.")
+		}
 		return err.Error()
 	}
 	out := &stream{}
@@ -554,6 +651,9 @@ func (s *service) converse(call *mc.Call, b *bridge, answer bool) string {
 		time.Sleep(300 * time.Millisecond)
 		call.Hangup()
 		reason = "ended by the assistant"
+	case <-group:
+		call.Hangup()
+		reason = "turned into a group call"
 	case <-limit.C:
 		call.Hangup()
 		reason = "time limit"

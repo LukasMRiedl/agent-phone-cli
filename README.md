@@ -8,7 +8,7 @@ Talk to your AI assistant on the phone, over ordinary WhatsApp calls. Your assis
 Connect any command-line AI agent, such as [Hermes Agent](https://hermes-agent.nousresearch.com/) or Claude Code, and the voice can look things up and carry out actions during the call.
 
 - **Incoming and outgoing calls.** Your agent or a cron job starts a call with one command.
-- **Only you.** Calls from any number other than yours are rejected.
+- **Only you.** Calls from any number other than yours are rejected, and so are group calls.
 - **Works with any agent** that reads a prompt from stdin and prints an answer. It also works with no agent at all.
 - **Slow lookups do not block the conversation.** The voice keeps talking and passes the result on when it arrives.
 - **Actions need a spoken yes**, and the voice only says "done" if the agent reports that it is done.

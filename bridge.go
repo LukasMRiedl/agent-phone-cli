@@ -36,12 +36,14 @@ func encode(kind byte, data []byte) []byte {
 type bridge struct {
 	cmd    *exec.Cmd
 	msgs   chan frame
+	exited chan struct{} // closed when the process has ended its output
 	mu     sync.Mutex
 	closed bool
 	input  chan []byte
 }
 
-func startBridge(direction, reason string) (*bridge, error) {
+// bridgeCommand runs bridge.py from the directory of this program.
+func bridgeCommand(args ...string) (*exec.Cmd, error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return nil, err
@@ -50,8 +52,27 @@ func startBridge(direction, reason string) (*bridge, error) {
 		return nil, err
 	}
 	dir := filepath.Dir(exe)
-	cmd := exec.Command(filepath.Join(dir, ".venv", "bin", "python"), "-I", filepath.Join(dir, "bridge.py"),
-		"--direction", direction, "--reason", reason)
+	args = append([]string{"-I", filepath.Join(dir, "bridge.py")}, args...)
+	return exec.Command(filepath.Join(dir, ".venv", "bin", "python"), args...), nil
+}
+
+// checkBridge finds a broken Python environment or config.json at startup instead of on the first call.
+func checkBridge() error {
+	cmd, err := bridgeCommand("--check")
+	if err != nil {
+		return err
+	}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("bridge.py --check: %w\n%s", err, out)
+	}
+	return nil
+}
+
+func startBridge(direction, reason string) (*bridge, error) {
+	cmd, err := bridgeCommand("--direction", direction, "--reason", reason)
+	if err != nil {
+		return nil, err
+	}
 	cmd.Stderr = os.Stderr
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -64,7 +85,7 @@ func startBridge(direction, reason string) (*bridge, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	b := &bridge{cmd: cmd, msgs: make(chan frame, 64), input: make(chan []byte, 64)}
+	b := &bridge{cmd: cmd, msgs: make(chan frame, 64), exited: make(chan struct{}), input: make(chan []byte, 64)}
 	go func() {
 		for data := range b.input {
 			stdin.Write(data) // after the bridge stops reading, the rest is discarded
@@ -84,6 +105,7 @@ func startBridge(direction, reason string) (*bridge, error) {
 			}
 			b.msgs <- frame{header[0], data}
 		}
+		close(b.exited)
 		close(b.msgs)
 		if err := cmd.Wait(); err != nil {
 			fmt.Fprintln(os.Stderr, "bridge exited:", err)
