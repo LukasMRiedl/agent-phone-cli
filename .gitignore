@@ -1,0 +1,15 @@
+/whatsapp-gemini-live
+.venv/
+__pycache__/
+*.pyc
+
+# Local state and secrets, in case the state directory is inside the checkout
+.env
+config.json
+!/examples/*/config.json
+*.db
+*.db-*
+*.sock
+*.lock
+calls.jsonl
+*.wav

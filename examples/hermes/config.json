@@ -1,0 +1,9 @@
+{
+  "phone": "+15551234567",
+  "name": "Alex",
+  "assistant_name": "Hermes",
+  "language": "en-US",
+  "agent_command": "hermes chat -Q --oneshot --source tool --query-file -",
+  "context_command": "cat ~/.hermes/SOUL.md ~/.hermes/memories/USER.md ~/.hermes/memories/MEMORY.md",
+  "notify_command": "hermes send -t telegram -q -f -"
+}

@@ -1,0 +1,16 @@
+[Unit]
+Description=WhatsApp phone calls with Gemini Live
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Contains GEMINI_API_KEY=…
+EnvironmentFile=%h/.whatsapp-gemini-live/.env
+# agent_command, context_command and notify_command are looked up here.
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/whatsapp-gemini-live/whatsapp-gemini-live serve
+Restart=on-failure
+RestartSec=60
+
+[Install]
+WantedBy=default.target

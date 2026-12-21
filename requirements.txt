@@ -1,0 +1,3 @@
+google-genai>=3.11,<4
+numpy>=2
+soxr>=1.0

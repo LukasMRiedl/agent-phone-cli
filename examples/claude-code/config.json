@@ -1,0 +1,8 @@
+{
+  "phone": "+15551234567",
+  "name": "Alex",
+  "assistant_name": "Claude",
+  "language": "en-US",
+  "agent_command": "cd ~/assistant && claude -p --allowedTools Read,Glob,Grep,WebSearch",
+  "context_command": "cat ~/assistant/CLAUDE.md"
+}
