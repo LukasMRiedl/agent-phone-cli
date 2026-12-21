@@ -174,6 +174,25 @@ class BridgeTest(unittest.TestCase):
         call = self.ask("echo 'DONE: set'", "default_api:do_action", {"task": "remind me"})
         self.assertEqual(call.respond.await_args.args[1], {"status": "done", "result": "set"})
 
+    def test_late_result_does_not_interrupt_the_goodbye(self):
+        """Delivering it would count as an interruption and keep the line open."""
+        async def scenario(hangs_up):
+            call = make_call(agent_command="sleep 0.2; echo 42")
+            call.respond, call.say = mock.AsyncMock(), mock.AsyncMock()
+            call.ending = types.FunctionCall(id="1", name="hang_up")
+            task = asyncio.create_task(call.ask(types.FunctionCall(id="2", name="look_up"), "look_up"))
+            await asyncio.sleep(0.4)
+            self.assertEqual(call.say.await_count, 0)
+            if hangs_up:
+                call.over.set()
+            else:
+                call.ending = None  # the user kept talking
+            await asyncio.wait_for(task, 2)
+            return call.say.await_count
+        with mock.patch.object(bridge, "ASK_PATIENCE", 0.05):
+            self.assertEqual(asyncio.run(scenario(True)), 0)
+            self.assertEqual(asyncio.run(scenario(False)), 1)
+
     def test_result_survives_a_reconnect(self):
         async def scenario():
             call = make_call()

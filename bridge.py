@@ -489,6 +489,9 @@ class Call:
         if action:
             entry["status"], result["result"] = outcome(entry["result"])
             result = {"status": entry["status"], **result}
+        # A late result would interrupt the goodbye: hold it back until the call is over or the user keeps talking.
+        while not done and self.ending and not self.over.is_set():
+            await asyncio.sleep(0.1)
         if self.over.is_set():
             return
         if done:
