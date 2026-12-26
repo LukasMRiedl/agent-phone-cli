@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"time"
 
@@ -207,6 +208,10 @@ func (b *bridge) pump(out *stream, hangup chan struct{}) {
 			continue
 		}
 		switch e["event"] {
+		case "gain":
+			if gain, err := strconv.ParseFloat(e["gain"], 32); err == nil {
+				out.setGain(float32(gain))
+			}
 		case "flush":
 			out.flush()
 		case "hangup":
@@ -215,10 +220,15 @@ func (b *bridge) pump(out *stream, hangup chan struct{}) {
 	}
 }
 
+// fade is the change of volume per sample: 0 to 1 in 100 ms, so that nothing clicks.
+const fade = 1.0 / 1600
+
 // stream is a live AudioSource: whole frames from Gemini, silence while none are queued.
 type stream struct {
-	mu  sync.Mutex
-	buf []float32
+	mu   sync.Mutex
+	buf  []float32
+	down float32 // reduction of the volume right now, 0 = full volume
+	want float32 // reduction it is moving to
 }
 
 func (s *stream) push(pcm []byte) {
@@ -237,17 +247,46 @@ func (s *stream) ReadFrame() ([]float32, error) {
 	if len(s.buf) < mc.FrameSamples {
 		return nil, nil
 	}
+	return s.next(), nil
+}
+
+// next takes one frame off the queue and applies the volume; s.mu is held.
+func (s *stream) next() []float32 {
 	frame := append([]float32(nil), s.buf[:mc.FrameSamples]...)
 	s.buf = s.buf[mc.FrameSamples:]
-	return frame, nil
+	for i := range frame {
+		if s.down < s.want {
+			s.down = min(s.down+fade, s.want)
+		} else {
+			s.down = max(s.down-fade, s.want)
+		}
+		frame[i] *= 1 - s.down
+	}
+	return frame
+}
+
+func (s *stream) setGain(gain float32) {
+	s.mu.Lock()
+	s.want = 1 - gain
+	s.mu.Unlock()
 }
 
 func (s *stream) Close() error { return nil }
 
+// flush drops what is queued except for one frame that fades out; what follows has full volume.
 func (s *stream) flush() {
 	s.mu.Lock()
-	s.buf = nil
-	s.mu.Unlock()
+	defer s.mu.Unlock()
+	if len(s.buf) < mc.FrameSamples {
+		s.buf = nil
+	} else {
+		frame := s.next()
+		for i := range frame {
+			frame[i] *= 1 - float32(i+1)/float32(len(frame))
+		}
+		s.buf = frame
+	}
+	s.down, s.want = 0, 0
 }
 
 func (s *stream) waitDrained(timeout time.Duration) {

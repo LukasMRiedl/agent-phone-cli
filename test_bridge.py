@@ -4,6 +4,7 @@ import asyncio
 import io
 import json
 import os
+import socket
 import struct
 import tempfile
 import time
@@ -43,6 +44,9 @@ class Frames:
             frames.append((kind, data[5:5 + size]))
             data = data[5 + size:]
         return frames
+
+    def events(self):
+        return [json.loads(data)["event"] for kind, data in self.read() if kind == b"E"]
 
 
 class BridgeTest(unittest.TestCase):
@@ -95,14 +99,14 @@ class BridgeTest(unittest.TestCase):
             asyncio.run(bridge.run_command("sleep 30 | cat", "", 0.3))
         self.assertLess(time.monotonic() - start, 5)
 
-    def ask(self, command, name, args, patience=5):
+    def ask(self, command, name, args):
         call = make_call(agent_command=command)
-        call.respond, call.say = mock.AsyncMock(), mock.AsyncMock()
-        with mock.patch.object(bridge, "ASK_PATIENCE", patience):
-            async def scenario():
-                call.on_tool(types.FunctionCall(id="1", name=name, args=args))
-                await asyncio.gather(*call.tasks)
-            asyncio.run(scenario())
+        call.respond = mock.AsyncMock()
+
+        async def scenario():
+            call.on_tool(types.FunctionCall(id="1", name=name, args=args))
+            await asyncio.gather(*call.tasks)
+        asyncio.run(scenario())
         return call
 
     def test_action_reports_status(self):
@@ -111,10 +115,62 @@ class BridgeTest(unittest.TestCase):
         call = self.ask("exit 1", "do_action", {"task": "remind me"})
         self.assertEqual(call.respond.await_args.args[1]["status"], "not done")
 
-    def test_slow_lookup_is_delivered_later(self):
-        call = self.ask("sleep 0.5; echo 42", "look_up", {"question": "the answer?"}, patience=0.1)
-        self.assertIn("still running", call.respond.await_args.args[1]["status"])
-        call.say.assert_awaited_once_with('[Result for "the answer?": 42]')
+    def lookup(self, silent, loud=0.0):
+        """The responses Gemini gets for a lookup of 1.5 s."""
+        async def scenario():
+            call = make_call()
+            call.user_loud = loud
+            call.respond = mock.AsyncMock()
+
+            async def ask_agent(action, request):
+                for _ in range(15):
+                    await asyncio.sleep(0.1)
+                    if not silent:
+                        call.user_loud = time.monotonic()
+                return "42"
+            call.ask_agent = ask_agent
+            await call.ask(types.FunctionCall(id="1", name="look_up"), "look_up")
+            return call
+        with mock.patch.object(bridge, "LOOKUP_QUIET", 0.5):
+            call = asyncio.run(scenario())
+        self.assertAlmostEqual(call.actions[0]["seconds"], 1.5, delta=0.3)
+        return call.respond.await_args_list
+
+    def test_silence_during_a_lookup_is_bridged_without_ending_it(self):
+        interim, result = self.lookup(silent=True)
+        self.assertTrue(interim.kwargs["more"])  # otherwise Gemini starts the same lookup again
+        self.assertEqual(result.args[1], {"result": "42"})
+
+    def test_a_lookup_does_not_disturb_a_running_conversation(self):
+        self.assertEqual([c.args[1] for c in self.lookup(silent=False)], [{"result": "42"}])
+
+    def test_a_lookup_without_a_word_is_announced(self):
+        with mock.patch.object(bridge, "LOOKUP_QUIET", 60):
+            first = self.lookup(silent=True, loud=time.monotonic())[0]
+        self.assertIn("you are checking", first.args[1]["hint"])
+        self.assertTrue(first.kwargs["more"])
+
+    def test_a_repeated_call_runs_only_once(self):
+        async def scenario():
+            call = make_call()
+            call.respond, call.ask_agent = mock.AsyncMock(), mock.AsyncMock(return_value="DONE: set")
+            for number in "12":
+                call.on_tool(types.FunctionCall(id=number, name="do_action", args={"task": "remind me"}))
+            await asyncio.gather(*call.tasks)
+            call.on_tool(types.FunctionCall(id="3", name="do_action", args={"task": "remind me"}))  # asked again later
+            await asyncio.gather(*call.tasks)
+            return call
+        call = asyncio.run(scenario())
+        self.assertEqual(call.ask_agent.await_count, 2)
+        self.assertEqual(call.respond.await_count, 3)
+
+    def test_reply_time_counts_from_the_last_word_to_the_first_sound(self):
+        call = make_call()
+        with Frames():
+            call.user_loud = time.monotonic() - 1
+            call.play(bytes(4800))
+            call.play(bytes(4800))
+        self.assertEqual(call.reply_times, [1.0])
 
     def test_agent_sees_background_and_earlier_results(self):
         (self.state / "persona.md").write_text("Dentist on Friday.", encoding="utf-8")
@@ -150,7 +206,7 @@ class BridgeTest(unittest.TestCase):
             return call
         with Frames() as frames, mock.patch.object(bridge, "HANG_UP_QUIET", quiet):
             call = asyncio.run(scenario())
-        return call, [json.loads(data)["event"] for _, data in frames.read()]
+        return call, frames.events()
 
     def test_hang_up_after_the_goodbye(self):
         self.assertEqual(self.hang_up({"turn_complete": True})[1], ["hangup"])
@@ -168,30 +224,30 @@ class BridgeTest(unittest.TestCase):
         async def scenario():
             call = make_call()
             call.on_tool(types.FunctionCall(id="1", name="default_api:hang_up"))
-            call.timers[0].cancel()
+            for timer in call.timers:
+                timer.cancel()
             return call.ending
         self.assertIsNotNone(asyncio.run(scenario()))
         call = self.ask("echo 'DONE: set'", "default_api:do_action", {"task": "remind me"})
         self.assertEqual(call.respond.await_args.args[1], {"status": "done", "result": "set"})
 
-    def test_late_result_does_not_interrupt_the_goodbye(self):
+    def test_result_does_not_interrupt_the_goodbye(self):
         """Delivering it would count as an interruption and keep the line open."""
         async def scenario(hangs_up):
             call = make_call(agent_command="sleep 0.2; echo 42")
-            call.respond, call.say = mock.AsyncMock(), mock.AsyncMock()
+            call.respond = mock.AsyncMock()
             call.ending = types.FunctionCall(id="1", name="hang_up")
             task = asyncio.create_task(call.ask(types.FunctionCall(id="2", name="look_up"), "look_up"))
             await asyncio.sleep(0.4)
-            self.assertEqual(call.say.await_count, 0)
+            self.assertEqual(call.respond.await_count, 0)
             if hangs_up:
                 call.over.set()
             else:
                 call.ending = None  # the user kept talking
             await asyncio.wait_for(task, 2)
-            return call.say.await_count
-        with mock.patch.object(bridge, "ASK_PATIENCE", 0.05):
-            self.assertEqual(asyncio.run(scenario(True)), 0)
-            self.assertEqual(asyncio.run(scenario(False)), 1)
+            return call.respond.await_count
+        self.assertEqual(asyncio.run(scenario(True)), 0)
+        self.assertEqual(asyncio.run(scenario(False)), 1)
 
     def test_result_survives_a_reconnect(self):
         async def scenario():
@@ -258,6 +314,8 @@ class BridgeTest(unittest.TestCase):
             load(agent_comand="cat")
         with self.assertRaisesRegex(ValueError, "vocabulary"):
             load(vocabulary="Nova")
+        with self.assertRaisesRegex(ValueError, "stop_words"):
+            load(stop_words=["halt", ""])
 
     def test_example_configs_are_valid(self):
         root = Path(__file__).parent
@@ -293,6 +351,240 @@ class BridgeTest(unittest.TestCase):
                 mock.patch.object(bridge.sys, "argv", ["bridge.py", "--direction", "in"]), self.assertRaises(SystemExit):
             asyncio.run(bridge.main())
         self.assertEqual(json.loads(frames.read()[0][1])["event"], "failed")
+
+
+def voice(seconds, level=3000):
+    t = np.arange(int(seconds * 16000)) / 16000
+    return sum(np.sin(2 * np.pi * 120 * n * t) / n for n in range(1, 20)) * level
+
+
+def noise(seconds, level):
+    return np.random.default_rng(1).normal(0, level, int(seconds * 16000))
+
+
+def quiet(seconds):
+    return noise(seconds, 20)
+
+
+class TalkOverTest(unittest.TestCase):
+    """The user talks while the voice is speaking."""
+    def listen(self, *sounds, speaking=lambda t: True):
+        ear, sent, events = bridge.Ear(), b"", []
+        pcm = np.concatenate(sounds).clip(-32768, 32767).astype("<i2").tobytes()
+        for i in range(0, len(pcm) - bridge.CHUNK_BYTES + 1, bridge.CHUNK_BYTES):
+            audio, what = ear.feed(pcm[i:i + bridge.CHUNK_BYTES], speaking(i / 32000))
+            sent += audio
+            if what:
+                events.append((what, round(i / 32000, 1)))
+            if what == "stop":
+                speaking = lambda t: False
+        return np.frombuffer(sent, "<i2"), events, ear
+
+    def test_a_short_interjection_is_noticed_quickly_and_kept_from_gemini(self):
+        sent, events, _ = self.listen(quiet(1), voice(0.4), quiet(4))
+        self.assertEqual([e for e, _ in events], ["start", "short"])
+        self.assertLessEqual(events[0][1], 1.2)
+        self.assertLessEqual(events[1][1], 2.0)
+        self.assertFalse(sent.any())
+
+    def test_going_on_stops_the_voice_and_gemini_hears_it_from_the_start(self):
+        sent, events, _ = self.listen(quiet(1), voice(2), quiet(1))
+        self.assertEqual([e for e, _ in events], ["start", "stop"])
+        self.assertAlmostEqual(events[1][1], 1 + bridge.BARGE_IN, delta=0.2)
+        self.assertGreater(np.abs(sent).sum(), 0.98 * np.abs(voice(2)).sum())
+
+    def test_noise_is_not_speech(self):
+        engine = np.sin(2 * np.pi * 90 * np.arange(16000 * 8) / 16000) * 4000
+        wind = noise(8, 3000) * np.clip(np.sin(np.arange(8 * 16000) / 16000), 0.1, 1)
+        knock = np.concatenate([noise(0.05, 9000), quiet(0.5)] * 4)
+        for name, sound in {"steady": noise(8, 3000), "engine": engine, "wind": wind, "knocking": knock}.items():
+            with self.subTest(name):
+                self.assertNotIn("stop", [e for e, _ in self.listen(quiet(1), sound)[1]])
+        self.assertEqual(self.listen(noise(8, 3000))[1], [])
+        self.assertEqual(self.listen(quiet(1), knock)[1], [])
+
+    def test_speech_is_noticed_above_background_noise(self):
+        background = noise(6, 400)
+        background[3 * 16000:5 * 16000] += voice(2)  # after 3 s the background is known
+        self.assertEqual([e for e, _ in self.listen(background)[1]], ["start", "stop"])
+
+    def test_an_answer_given_just_before_the_voice_ends_reaches_gemini(self):
+        sent, _, _ = self.listen(quiet(1), voice(0.4), quiet(3), speaking=lambda t: t < 2.5)
+        self.assertGreater((np.abs(sent) > 1000).sum(), 0.4 * 16000 * 0.5)
+        sent, _, _ = self.listen(quiet(1), voice(0.4), quiet(6), speaking=lambda t: t < 6)
+        self.assertFalse((np.abs(sent) > 1000).any())
+
+    def test_nothing_changes_while_the_voice_is_silent(self):
+        sound = np.concatenate([quiet(1), voice(2), quiet(1)])
+        sent, _, _ = self.listen(sound, speaking=lambda t: False)
+        self.assertTrue((sent == sound.astype("<i2")[:len(sent)]).all())
+        self.assertGreaterEqual(len(sent), len(sound) - 480)
+
+    def call(self, said, sound, ending=False):
+        """Events for the service, the call and the audio for Gemini when `sound` comes into a long reply."""
+        async def scenario():
+            call = make_call()
+            call.respond = mock.AsyncMock()
+            call.write_down = mock.AsyncMock(return_value=said)
+            call.play(bytes(48000 * 30))
+            if ending:
+                call.ending = types.FunctionCall(id="1", name="hang_up")
+            pcm, sent = np.concatenate(sound).astype("<i2").tobytes(), b""
+            for i in range(0, len(pcm), bridge.CHUNK_BYTES):
+                sent += call.overhear(pcm[i:i + bridge.CHUNK_BYTES])
+                await asyncio.sleep(0)
+            return call, np.frombuffer(sent, "<i2")
+        with Frames() as frames:
+            call, sent = asyncio.run(scenario())
+        return frames.events(), call, sent
+
+    def test_mhm_only_lowers_the_voice(self):
+        events, call, sent = self.call("Mhm.", (quiet(1), voice(0.3), quiet(1)))
+        self.assertEqual(events, ["gain", "gain"])
+        self.assertEqual((call.gain, call.muted, sent.any()), (1.0, False, False))
+
+    def test_a_short_stop_stops(self):
+        for said in ("Stop!", "Wait a second.", "No, that's wrong.", "Nova?"):
+            events, call, sent = self.call(said, (quiet(1), voice(0.3), quiet(1)))
+            self.assertEqual(events, ["gain", "flush"])
+            self.assertTrue(call.muted and sent.any())
+
+    def test_stop_words_are_whole_words_and_configurable(self):
+        call = make_call()
+        self.assertFalse(call.means_stop("I know, nonstop"))
+        call = make_call(stop_words=["warte", "¿qué?"], assistant_name="")
+        self.assertTrue(call.means_stop("Warte mal"))
+        self.assertTrue(call.means_stop("¿Qué?"))
+        self.assertFalse(call.means_stop("Stop"))
+        self.assertFalse(make_call(stop_words=[], assistant_name="").means_stop("Yes."))
+
+    def test_gemini_gets_the_whole_speech_without_a_gap(self):
+        said = voice(2.5)
+        _, _, sent = self.call("", (quiet(1), said, quiet(0.3)))
+        heard = np.flatnonzero(np.abs(sent) > 1000)
+        self.assertAlmostEqual((heard[-1] - heard[0]) / 16000, 2.5, delta=0.05)
+
+    def test_the_rest_of_a_stopped_reply_is_dropped_but_not_the_next(self):
+        async def turn():
+            yield types.LiveServerMessage(server_content=types.LiveServerContent(interrupted=True))
+
+        async def nothing():
+            return
+            yield
+        _, call, _ = self.call("", (quiet(1), voice(2)))
+        with Frames() as frames:
+            call.play(bytes(48000))
+            self.assertEqual(frames.raw.getvalue(), b"")
+            asyncio.run(call.receive(mock.Mock(receive=mock.Mock(side_effect=[turn(), nothing()]))))
+            call.play(bytes(48000))
+            self.assertNotEqual(frames.raw.getvalue(), b"")
+
+    def test_talking_into_the_goodbye_keeps_the_call_but_bye_does_not(self):
+        _, call, _ = self.call("", (quiet(1), voice(2)), ending=True)
+        self.assertIsNone(call.ending)
+        self.assertIn("not hung up", call.respond.call_args.args[1]["status"])
+        _, call, _ = self.call("Bye.", (quiet(1), voice(0.4), quiet(1)), ending=True)
+        self.assertTrue(call.ending)
+
+
+class GapTest(unittest.TestCase):
+    """What Gemini gets when the phone sends packets only now and then."""
+    def hear(self, packets, until):
+        """Audio for Gemini as [(time, samples)]; packets are {arrival in ms: samples}."""
+        async def scenario():
+            call, now, sent = make_call(), [100.0], []
+            call.arrived = call.heard_until = 100.0
+            call.session = mock.Mock()
+
+            async def send(audio):
+                sent.append((now[0] - 100, np.frombuffer(audio.data, "<i2")))
+            call.session.send_realtime_input = send
+            with mock.patch.object(bridge.time, "monotonic", lambda: now[0]):
+                for ms in range(0, until, 20):
+                    now[0] = 100 + ms / 1000
+                    if ms in packets:
+                        call.arrived = now[0]
+                        await call.hear(packets[ms].astype("<i2").tobytes())
+                    elif now[0] - call.arrived > bridge.GAP:
+                        await call.hear()
+            return sent
+        return asyncio.run(scenario())
+
+    def heard(self, sent):
+        return np.concatenate([samples for _, samples in sent])
+
+    def test_silence_with_few_packets_lasts_as_long_as_it_took(self):
+        word = {ms: voice(0.06) for ms in range(60, 660, 60)}
+        for name, rest in (("a packet every 420 ms", range(660, 3000, 420)), ("every 180 ms", range(660, 3000, 180)),
+                           ("none", ())):
+            with self.subTest(name):
+                sent = self.hear(word | {ms: np.zeros(960) for ms in rest}, 3000)
+                silent = sum(len(samples) for t, samples in sent if t > 0.6) / 16000
+                self.assertAlmostEqual(silent, 2.4, delta=0.35)
+                done = next(t for i, (t, _) in enumerate(sent)
+                            if t > 0.6 and sum(len(s) for u, s in sent[:i + 1] if u > 0.6) >= 0.8 * 16000)
+                self.assertLess(done - 0.6, 0.8 + bridge.GAP + 0.15)
+
+    def test_complete_audio_stays_as_it_is(self):
+        packets = {ms: voice(0.06) if ms < 1200 else np.zeros(960) for ms in range(60, 3000, 60)}
+        sent = self.heard(self.hear(packets, 3000))
+        self.assertTrue((sent == np.concatenate(list(packets.values())).astype("<i2")).all())
+
+    def test_late_packets_arrive_whole_once_and_without_lasting_delay(self):
+        speech = np.split(voice(1.2), 20)
+        for late in (240, 600):  # below GAP: nothing is added; above: less than PAUSE_MS, so the turn goes on
+            with self.subTest(late=late):
+                packets = {60 * (i + 1): part for i, part in enumerate(speech[:10])}
+                packets[600 + late] = np.concatenate(speech[10:])
+                sent = self.hear(packets, 1800)
+                heard = self.heard(sent)
+                spoken = np.concatenate(speech).astype("<i2")
+                self.assertTrue((heard[:9600] == spoken[:9600]).all())
+                start = next(i for i, (t, _) in enumerate(sent) if t >= 0.6 + late / 1000)
+                self.assertTrue((self.heard(sent[start:])[:9600] == spoken[9600:]).all())
+                added = sum(len(s) for t, s in sent[:start] if t > 0.6) / 16000
+                self.assertLess(added, 0.01 if late < 1000 * bridge.GAP else bridge.PAUSE_MS / 1000)
+
+
+class ConnectTest(unittest.TestCase):
+    """The connection to Gemini when DNS returns two addresses, as with IPv6 first and IPv4 second. Both are local
+    ports here, so the test also runs without IPv6."""
+    def connect(self, *hanging):
+        """(which address was used, seconds)"""
+        async def scenario():
+            loop = asyncio.get_running_loop()
+            bridge.race_ipv6_and_ipv4(loop)
+            servers = [await asyncio.start_server(lambda r, w: w.close(), "127.0.0.1", 0) for _ in range(2)]
+            names = [server.sockets[0].getsockname() for server in servers]
+            found = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", name) for name in names]
+            real = loop.sock_connect
+
+            async def sock_connect(sock, address):
+                if names.index(address) in hanging:
+                    await asyncio.sleep(60)
+                await real(sock, address)
+            started = time.monotonic()
+            with mock.patch.object(loop, "getaddrinfo", mock.AsyncMock(return_value=found)), \
+                    mock.patch.object(loop, "sock_connect", sock_connect):
+                transport, _ = await asyncio.wait_for(loop.create_connection(asyncio.Protocol, "google.test", 443), 1)
+            used = names.index(transport.get_extra_info("peername"))
+            transport.close()
+            for server in servers:
+                server.close()
+            return used, time.monotonic() - started
+        return asyncio.run(scenario())
+
+    def test_a_working_first_address_is_used(self):
+        self.assertEqual(self.connect()[0], 0)
+
+    def test_a_hanging_first_address_costs_only_a_moment(self):
+        used, seconds = self.connect(0)
+        self.assertEqual(used, 1)
+        self.assertLess(seconds, 0.5)
+
+    def test_without_any_route_the_time_limit_applies(self):
+        with self.assertRaises(TimeoutError):
+            self.connect(0, 1)
 
 
 if __name__ == "__main__":

@@ -1,11 +1,12 @@
 """Talk to the assistant without WhatsApp: plays the service's role for bridge.py.
 
-    .venv/bin/python simulate.py [recording.wav ...]
+    .venv/bin/python simulate.py [--no-gaps] [recording.wav ...]
 
 Starts an outgoing call with your config.json, plays the WAV files (mono or stereo, 16 bit, any rate) one
 after the other in real time as the user's speech, and writes the assistant's voice to answers.wav.
 Without files you only hear the greeting. The transcript, note and estimated cost are printed;
 nothing is saved, and the agent is told not to change anything.
+Like the phone in a WhatsApp call it sends only a packet now and then during silence; --no-gaps sends all of it.
 """
 import asyncio
 import json
@@ -20,6 +21,8 @@ import soxr
 
 HERE = Path(__file__).resolve().parent
 FRAME = 960 * 2  # 60 ms of 16 kHz PCM16
+QUIET = 100       # RMS below which a phone sends (almost) nothing
+QUIET_FRAMES = 7  # one packet in 420 ms of silence, like a WhatsApp call
 
 
 def load(path):
@@ -31,7 +34,7 @@ def load(path):
         return soxr.resample(mono, f.getframerate(), 16000).astype("<i2").tobytes()
 
 
-async def main(paths):
+async def main(paths, gaps):
     clips = [load(p) for p in paths]
     proc = await asyncio.create_subprocess_exec(
         sys.executable, HERE / "bridge.py", "--direction", "out", "--dry-run",
@@ -63,10 +66,15 @@ async def main(paths):
 
     async def play(audio):
         """The user's speech in real time, then silence until the assistant has answered and is quiet for 2 s."""
-        start, i = time.monotonic(), 0
+        start, i, quiet = time.monotonic(), 0, 0
         spoken = start + len(audio) / 32000
         while not hangup.is_set() and not reader.done():
-            send(b"A", audio[i:i + FRAME].ljust(FRAME, b"\0"))
+            frame = audio[i:i + FRAME].ljust(FRAME, b"\0")
+            quiet = quiet + 1 if np.sqrt(np.mean(np.frombuffer(frame, "<i2").astype(float) ** 2)) < QUIET else 0
+            if not gaps or not quiet:
+                send(b"A", frame)
+            elif quiet % QUIET_FRAMES == 1:
+                send(b"A", bytes(FRAME))
             i += FRAME
             await asyncio.sleep(max(0, start + i / FRAME * 0.06 - time.monotonic()))
             now = time.monotonic()
@@ -95,4 +103,4 @@ async def main(paths):
 
 
 if __name__ == "__main__":
-    asyncio.run(main(sys.argv[1:]))
+    asyncio.run(main([a for a in sys.argv[1:] if a != "--no-gaps"], "--no-gaps" not in sys.argv))
