@@ -4,7 +4,7 @@ stdin/stdout carry frames: 1 byte kind, 4 bytes big-endian length, payload.
   'A' audio: PCM16 LE, 16 kHz mono. Audio for the call is sent in whole 60 ms frames.
   'E' event (JSON). Service -> bridge: answered, ended. Bridge -> service: ready, failed, gain, flush,
   hangup.
-Configuration is read from config.json and persona.md in $WHATSAPP_GEMINI_LIVE_HOME; --check only checks it.
+Configuration is read from config.json and persona.md in $AGENT_PHONE_CLI_HOME; --check only checks it.
 With --dry-run (simulate.py) nothing is saved and notify_command is not run.
 """
 import argparse
@@ -29,7 +29,7 @@ from google import genai
 from google.genai import types
 from websockets.exceptions import ConnectionClosed
 
-STATE = Path(os.environ.get("WHATSAPP_GEMINI_LIVE_HOME") or Path.home() / ".whatsapp-gemini-live")
+STATE = Path(os.environ.get("AGENT_PHONE_CLI_HOME") or Path.home() / ".agent-phone-cli")
 
 FRAME_BYTES = 960 * 2          # one 60 ms frame of 16 kHz PCM16 (service <-> bridge)
 CHUNK_BYTES = 480 * 2          # 30 ms: the Live API wants 20-40 ms input chunks

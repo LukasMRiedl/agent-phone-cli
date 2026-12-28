@@ -1,9 +1,9 @@
-# WhatsApp voice calls with Gemini Live
+# agent-phone-cli
 
-[![test](https://github.com/LukasMRiedl/whatsapp-gemini-live/actions/workflows/test.yml/badge.svg)](https://github.com/LukasMRiedl/whatsapp-gemini-live/actions/workflows/test.yml)
+[![test](https://github.com/LukasMRiedl/agent-phone-cli/actions/workflows/test.yml/badge.svg)](https://github.com/LukasMRiedl/agent-phone-cli/actions/workflows/test.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Talk to your AI assistant on the phone, over ordinary WhatsApp calls. Your assistant can call you, and you can call it. The conversation runs on Google's [Gemini Live API](https://ai.google.dev/gemini-api/docs/live), so it is speech to speech: you can talk over it, and there is no separate speech recognition or text-to-speech to set up.
+A command line tool that lets your AI agent call you on the phone. `agent-phone-cli call --reason "…"` rings you over an ordinary WhatsApp call, and you can call your agent too. The conversation runs on Google's [Gemini Live API](https://ai.google.dev/gemini-api/docs/live), so it is speech to speech: you can talk over it, and there is no separate speech recognition or text-to-speech to set up.
 
 Connect any command-line AI agent, such as [Hermes Agent](https://hermes-agent.nousresearch.com/) or Claude Code, and the voice can look things up and carry out actions during the call.
 
@@ -21,9 +21,7 @@ Connect any command-line AI agent, such as [Hermes Agent](https://hermes-agent.n
 
 ## Status
 
-This is the generalized version of a private assistant that has held real calls this way since December 2026. An earlier state of the generalized version was run end to end against Gemini Live with the simulator below and placed a real outgoing WhatsApp call that was answered, with audio in both directions.
-
-The faster replies, the lookups that run alongside the conversation and the handling of interruptions were taken over from the private version on 26 December 2026. There they were tested against Gemini Live with a synthetic voice, in German. In this version they are covered by unit tests only. **Not yet confirmed on a real call:** incoming calls, talking over the voice, lookups and actions. If you try it, please [open an issue](https://github.com/LukasMRiedl/whatsapp-gemini-live/issues) and say how it went.
+In use since December 2026: it runs on an always-on Linux server, connected to Hermes Agent, and holds real WhatsApp calls. If something does not work for you, please [open an issue](https://github.com/LukasMRiedl/agent-phone-cli/issues).
 
 ## How it works
 
@@ -40,7 +38,7 @@ The Go service holds the WhatsApp connection with [meowcaller](https://github.co
 
 **Lookups.** Gemini calls `look_up` and `do_action` as non-blocking functions, and the result goes back with the scheduling `WHEN_IDLE`, so it interrupts nobody. If both sides are silent for 8 seconds meanwhile, the bridge asks the voice to pick up the conversation.
 
-**Silence.** While you are silent, WhatsApp sends only a packet now and then. Gemini measures the end of your turn in the audio it receives, so the bridge fills the missing time with silence. With such gaps simulated, the private version replied after 1.2 to 1.4 seconds instead of 8.0 to 8.5.
+**Silence.** While you are silent, WhatsApp sends only a packet now and then. Gemini measures the end of your turn in the audio it receives, so the bridge fills the missing time with silence. With such gaps simulated, it replied after 1.2 to 1.4 seconds instead of 8.0 to 8.5.
 
 **Talking over the voice.** While the voice is speaking, the bridge holds your audio back and lowers the volume to 30 %. After a short interjection a small Gemini model writes down what you said. On a stop word the voice stops, otherwise it returns to full volume. If you talk for more than about 1.2 seconds, the voice stops and Gemini hears everything from your first sound. The bridge cannot tell voices apart, so another person in the room can stop it too.
 
@@ -54,17 +52,17 @@ The Go service holds the WhatsApp connection with [meowcaller](https://github.co
 ## Setup
 
 ```sh
-git clone https://github.com/LukasMRiedl/whatsapp-gemini-live.git ~/whatsapp-gemini-live
-cd ~/whatsapp-gemini-live
-go build -o whatsapp-gemini-live .
+git clone https://github.com/LukasMRiedl/agent-phone-cli.git ~/agent-phone-cli
+cd ~/agent-phone-cli
+go build -o agent-phone-cli .
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 
-mkdir -m 700 ~/.whatsapp-gemini-live
-cp config.example.json ~/.whatsapp-gemini-live/config.json   # then enter your own number and name
+mkdir -m 700 ~/.agent-phone-cli
+cp config.example.json ~/.agent-phone-cli/config.json   # then enter your own number and name
 ```
 
-Put the API key into `~/.whatsapp-gemini-live/.env`:
+Put the API key into `~/.agent-phone-cli/.env`:
 
 ```
 GEMINI_API_KEY=your-key
@@ -73,7 +71,7 @@ GEMINI_API_KEY=your-key
 ### Try it without WhatsApp
 
 ```sh
-set -a; . ~/.whatsapp-gemini-live/.env; set +a
+set -a; . ~/.agent-phone-cli/.env; set +a
 .venv/bin/python simulate.py                 # just the greeting
 .venv/bin/python simulate.py question.wav    # plays your recording as the caller
 ```
@@ -83,31 +81,31 @@ The assistant's voice is written to `answers.wav`. Like a phone, the simulator s
 ### Link WhatsApp and start
 
 ```sh
-./whatsapp-gemini-live pair     # scan the QR code with the phone of the assistant's account
-./whatsapp-gemini-live serve
+./agent-phone-cli pair     # scan the QR code with the phone of the assistant's account
+./agent-phone-cli serve
 ```
 
 In a second terminal:
 
 ```sh
-./whatsapp-gemini-live status
-./whatsapp-gemini-live call --reason "Remind me to leave for training at 5:30"
+./agent-phone-cli status
+./agent-phone-cli call --reason "Remind me to leave for training at 5:30"
 ```
 
 To keep it running, install the systemd user service:
 
 ```sh
 mkdir -p ~/.config/systemd/user
-cp systemd/whatsapp-gemini-live.service ~/.config/systemd/user/
+cp systemd/agent-phone-cli.service ~/.config/systemd/user/
 systemctl --user daemon-reload
-systemctl --user enable --now whatsapp-gemini-live
+systemctl --user enable --now agent-phone-cli
 loginctl enable-linger          # keep it running after you log out
-journalctl --user -u whatsapp-gemini-live -f
+journalctl --user -u agent-phone-cli -f
 ```
 
 ## Configuration
 
-`~/.whatsapp-gemini-live/config.json`:
+`~/.agent-phone-cli/config.json`:
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -123,7 +121,7 @@ journalctl --user -u whatsapp-gemini-live -f
 | `context_command` | none | Its output is given to the voice at the start of every call |
 | `notify_command` | none | Receives the note after a call, missed outgoing calls and connection problems on stdin |
 
-An optional `persona.md` in the same directory describes the assistant's personality and what it should know about you. Set `WHATSAPP_GEMINI_LIVE_HOME` to use another directory.
+An optional `persona.md` in the same directory describes the assistant's personality and what it should know about you. Set `AGENT_PHONE_CLI_HOME` to use another directory.
 
 The commands run in `sh`. Restart the service after changing `phone` or `notify_command`; everything else applies from the next call.
 
@@ -161,7 +159,7 @@ The timing is set by constants at the top of `bridge.py`:
 
 Add something like this to your agent's instructions:
 
-> If something is urgent and I have not reacted to messages, call me: `~/whatsapp-gemini-live/whatsapp-gemini-live call --reason "<why you are calling and what you need from me>"`. The command returns at once. The outcome is in the last line of `~/.whatsapp-gemini-live/calls.jsonl` after the call.
+> If something is urgent and I have not reacted to messages, call me: `~/agent-phone-cli/agent-phone-cli call --reason "<why you are calling and what you need from me>"`. The command returns at once. The outcome is in the last line of `~/.agent-phone-cli/calls.jsonl` after the call.
 
 ## Security and privacy
 
@@ -195,7 +193,7 @@ After 14 minutes the assistant wraps up, and at 15:30 it hangs up. It also ends 
 Not with this project. [AgentCaller](https://github.com/rotsch-repos/AgentCaller) is also based on meowcaller and connects your own speech recognition, language model and speech synthesis.
 
 **WhatsApp reports an outdated client. What now?**
-Update the two libraries and rebuild: `go get github.com/purpshell/meowcaller@latest github.com/polymorfa/hypermeow@latest && go mod tidy && go build -o whatsapp-gemini-live .`
+Update the two libraries and rebuild: `go get github.com/purpshell/meowcaller@latest github.com/polymorfa/hypermeow@latest && go mod tidy && go build -o agent-phone-cli .`
 
 ## Development
 

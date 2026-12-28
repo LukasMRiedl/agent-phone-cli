@@ -1,4 +1,4 @@
-module github.com/LukasMRiedl/whatsapp-gemini-live
+module github.com/LukasMRiedl/agent-phone-cli
 
 go 1.26.0
 

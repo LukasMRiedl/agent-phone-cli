@@ -1,9 +1,9 @@
-// whatsapp-gemini-live keeps a WhatsApp link open and holds phone calls with Gemini Live.
+// agent-phone-cli lets an AI agent hold phone calls with you, over WhatsApp and with Gemini Live.
 //
-//	whatsapp-gemini-live pair                  link the assistant's WhatsApp account (QR code)
-//	whatsapp-gemini-live serve                 run the service
-//	whatsapp-gemini-live call --reason "…"     ask the service to call you; returns at once
-//	whatsapp-gemini-live status                connection and call state
+//	agent-phone-cli pair                  link the assistant's WhatsApp account (QR code)
+//	agent-phone-cli serve                 run the service
+//	agent-phone-cli call --reason "…"     ask the service to call you; returns at once
+//	agent-phone-cli status                connection and call state
 package main
 
 import (
@@ -34,7 +34,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const homeEnv = "WHATSAPP_GEMINI_LIVE_HOME"
+const homeEnv = "AGENT_PHONE_CLI_HOME"
 
 const (
 	bridgeReadyOut = 60 * time.Second // context command and Gemini setup before dialing
@@ -72,7 +72,7 @@ func stateHome() (string, error) {
 		return filepath.Abs(dir)
 	}
 	user, err := os.UserHomeDir()
-	return filepath.Join(user, ".whatsapp-gemini-live"), err
+	return filepath.Join(user, ".agent-phone-cli"), err
 }
 
 func main() {
@@ -102,7 +102,7 @@ func run(home string, args []string) error {
 	case len(args) == 3 && args[0] == "call" && args[1] == "--reason" && strings.TrimSpace(args[2]) != "":
 		return request(home, map[string]string{"cmd": "call", "reason": strings.TrimSpace(args[2])})
 	}
-	return errors.New(`usage: whatsapp-gemini-live pair | serve | status | call --reason "why you are calling"`)
+	return errors.New(`usage: agent-phone-cli pair | serve | status | call --reason "why you are calling"`)
 }
 
 func request(home string, req map[string]string) error {
@@ -135,7 +135,7 @@ func lockDevice(home string) (*os.File, error) {
 	}
 	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		lock.Close()
-		return nil, errors.New("another whatsapp-gemini-live process is using this WhatsApp device; stop it first")
+		return nil, errors.New("another agent-phone-cli process is using this WhatsApp device; stop it first")
 	}
 	return lock, nil
 }
@@ -176,7 +176,7 @@ func pair(home string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	// Shown under "Linked devices"; read at pairing time.
-	store.DeviceProps.Os = proto.String("whatsapp-gemini-live")
+	store.DeviceProps.Os = proto.String("agent-phone-cli")
 	store.DeviceProps.PlatformType = waCompanionReg.DeviceProps_CHROME.Enum()
 	db, dev, err := openDevice(ctx, home)
 	if err != nil {
@@ -288,7 +288,7 @@ func serve(home string) error {
 	}
 	defer db.Close()
 	if dev.ID == nil {
-		return errors.New("WhatsApp is not linked yet; run `whatsapp-gemini-live pair` first")
+		return errors.New("WhatsApp is not linked yet; run `agent-phone-cli pair` first")
 	}
 
 	sock := filepath.Join(home, "voice.sock")
