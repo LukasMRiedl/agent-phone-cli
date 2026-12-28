@@ -3,25 +3,25 @@
 [![test](https://github.com/LukasMRiedl/agent-phone-cli/actions/workflows/test.yml/badge.svg)](https://github.com/LukasMRiedl/agent-phone-cli/actions/workflows/test.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-A command line tool that lets your AI agent call you on the phone. `agent-phone-cli call --reason "…"` rings you over an ordinary WhatsApp call, and you can call your agent too. The conversation runs on Google's [Gemini Live API](https://ai.google.dev/gemini-api/docs/live), so it is speech to speech: you can talk over it, and there is no separate speech recognition or text-to-speech to set up.
+A phone for your AI agent. It calls you when something matters, and you can call it whenever you like.
 
-Connect any command-line AI agent, such as [Hermes Agent](https://hermes-agent.nousresearch.com/) or Claude Code, and the voice can look things up and carry out actions during the call.
+```sh
+agent-phone-cli call --reason "The 5:30 train is cancelled. The next one leaves at 6:10."
+```
 
-- **Incoming and outgoing calls.** Your agent or a cron job starts a call with one command.
-- **Only you.** Calls from any number other than yours are rejected, and so are group calls.
-- **Works with any agent** that reads a prompt from stdin and prints an answer. It also works with no agent at all.
-- **Slow lookups do not block the conversation.** The voice keeps talking and passes the result on when it arrives, without cutting anyone off.
-- **You can talk over it.** The voice gets quieter first. A "mhm" does not stop it, a "stop" or a longer remark does.
-- **Actions need a spoken yes**, and the voice only says "done" if the agent reports that it is done.
-- **A note after each call**, with transcript and estimated cost, in a local file.
-- **Self-hosted, no phone provider.** No Twilio, no SIP and no WhatsApp Business API.
+Your phone rings with an ordinary WhatsApp call. You talk to your agent, it looks things up while you speak, and it carries out what you confirm.
+
+Works with [Hermes Agent](https://hermes-agent.nousresearch.com/), Claude Code and any other agent that runs on the command line.
+
+- **Natural conversation.** Interrupt it at any time. The voice runs on Google's [Gemini Live API](https://ai.google.dev/gemini-api/docs/live).
+- **No waiting on the line.** The voice keeps talking while your agent works in the background.
+- **Only you.** Calls from other numbers and group calls are rejected.
+- **You stay in control.** Actions need your spoken yes.
+- **A note after each call**, with transcript and estimated cost.
+- **Self-hosted.** No Twilio, no SIP, no WhatsApp Business API.
 
 > [!WARNING]
-> This uses an unofficial WhatsApp client. It is not affiliated with or endorsed by WhatsApp, Meta or Google. Automating a WhatsApp account can violate the terms of service, and **the account can be banned**. Use a separate number for the assistant, and only call yourself.
-
-## Status
-
-In use since December 2026: it runs on an always-on Linux server, connected to Hermes Agent, and holds real WhatsApp calls. If something does not work for you, please [open an issue](https://github.com/LukasMRiedl/agent-phone-cli/issues).
+> This uses an unofficial WhatsApp client and is not affiliated with WhatsApp, Meta or Google. Automating a WhatsApp account can violate the terms of service, and **the account can be banned**. Use a separate number for the assistant, and only call yourself.
 
 ## How it works
 
@@ -34,20 +34,16 @@ flowchart LR
     trigger[Agent, cron, script] -- "call --reason" --> service
 ```
 
-The Go service holds the WhatsApp connection with [meowcaller](https://github.com/purpshell/meowcaller). For each call it starts `bridge.py`, which connects the audio with a Gemini Live session. An outgoing call is only dialed, and an incoming one only answered, once Gemini is ready.
+The Go service keeps the WhatsApp connection open with [meowcaller](https://github.com/purpshell/meowcaller). For each call it starts `bridge.py`, which connects the audio with Gemini Live. The call only starts once Gemini is ready.
 
-**Lookups.** Gemini calls `look_up` and `do_action` as non-blocking functions, and the result goes back with the scheduling `WHEN_IDLE`, so it interrupts nobody. If both sides are silent for 8 seconds meanwhile, the bridge asks the voice to pick up the conversation.
-
-**Silence.** While you are silent, WhatsApp sends only a packet now and then. Gemini measures the end of your turn in the audio it receives, so the bridge fills the missing time with silence. With such gaps simulated, it replied after 1.2 to 1.4 seconds instead of 8.0 to 8.5.
-
-**Talking over the voice.** While the voice is speaking, the bridge holds your audio back and lowers the volume to 30 %. After a short interjection a small Gemini model writes down what you said. On a stop word the voice stops, otherwise it returns to full volume. If you talk for more than about 1.2 seconds, the voice stops and Gemini hears everything from your first sound. The bridge cannot tell voices apart, so another person in the room can stop it too.
+If you talk while the voice is speaking, it gets quieter. A "mhm" does not stop it, a "stop" or a longer remark does. It cannot tell voices apart, so other people in the room can interrupt it too.
 
 ## Requirements
 
 - Linux with an always-on connection. macOS may work but is untested. Windows needs WSL.
 - [Go](https://go.dev/dl/) 1.26 or newer and Python 3.11 or newer
 - A [Gemini API key](https://aistudio.google.com/apikey)
-- A **second WhatsApp account** for the assistant, on its own phone number. You call that account, and it calls you.
+- A **second WhatsApp account** for the assistant, on its own phone number. WhatsApp cannot call itself, so your own account does not work.
 
 ## Setup
 
@@ -116,7 +112,7 @@ journalctl --user -u agent-phone-cli -f
 | `voice` | Gemini's default | Name of a Gemini Live voice |
 | `model` | `gemini-live-1` | Gemini Live model |
 | `vocabulary` | `[]` | Names and terms that speech recognition should know |
-| `stop_words` | English words such as `stop`, `wait`, `no` | Short interjections that stop the voice. Set your own if `language` is not English, for example `["stopp", "warte", "halt", "nein"]`. The assistant's name always counts. |
+| `stop_words` | English words such as `stop`, `wait`, `no` | Short interjections that stop the voice. Set your own if `language` is not English. The assistant's name always counts. |
 | `agent_command` | none | Answers questions and carries out actions, see below |
 | `context_command` | none | Its output is given to the voice at the start of every call |
 | `notify_command` | none | Receives the note after a call, missed outgoing calls and connection problems on stdin |
@@ -125,7 +121,7 @@ An optional `persona.md` in the same directory describes the assistant's persona
 
 The commands run in `sh`. Restart the service after changing `phone` or `notify_command`; everything else applies from the next call.
 
-`context_command` must finish within 5 seconds for incoming calls, because the phone is already ringing, and within 40 seconds for outgoing calls. If it takes longer, the call goes ahead without it. Cache slow sources such as calendars in a file. What the voice already knows it answers at once, so data you often ask about belongs here.
+`context_command` must finish within 5 seconds for incoming calls, because the phone is already ringing, and within 40 seconds for outgoing calls. Otherwise the call goes ahead without it. The voice answers at once from this output, so put data here that you often ask about, and cache slow sources such as calendars in a file.
 
 The timing is set by constants at the top of `bridge.py`:
 
@@ -149,7 +145,7 @@ The timing is set by constants at the top of `bridge.py`:
 "notify_command": "hermes send -t telegram -q -f -"
 ```
 
-**Claude Code** ([full example](examples/claude-code/config.json)), here limited to reading files and searching the web:
+**Claude Code** ([full example](examples/claude-code/config.json)), limited to reading files and searching the web:
 
 ```json
 "agent_command": "cd ~/assistant && claude -p --tools Read,Glob,Grep,WebSearch --allowedTools Read,Glob,Grep,WebSearch --strict-mcp-config"
@@ -164,7 +160,7 @@ Add something like this to your agent's instructions:
 ## Security and privacy
 
 - `agent_command` runs with the rights of your user account, driven by what is said on the phone. Give the agent only the permissions you would hand to someone holding your phone.
-- The prompts tell the agent not to delete anything, spend money, or write to other people from a call. That is an instruction to a model, not a technical barrier.
+- The agent is told not to delete anything, spend money or write to other people during a call, but nothing enforces this.
 - The audio and the assistant's context go to Google. Check the [Gemini API terms](https://ai.google.dev/gemini-api/terms) for how the data is used, which differs between the free and the paid tier.
 - Audio is not stored. Transcripts and notes are kept in `calls.jsonl`, readable only by your user. Delete the file whenever you like.
 - `whatsapp.db` contains the login of the assistant's WhatsApp account. Treat it like a password.
@@ -172,25 +168,16 @@ Add something like this to your agent's instructions:
 ## FAQ
 
 **How much does a call cost?**
-Short calls came to about 3 to 4 US cents per minute with `gemini-live-1` in December 2026. The lookups of your agent are extra. Each record in `calls.jsonl` has an estimate. It leaves out the small model that writes down short interjections.
+About 3 to 4 US cents per minute with `gemini-live-1` (December 2026), plus whatever your agent costs. `calls.jsonl` has an estimate for each call.
 
 **The voice replies slowly. What can I check?**
 `reply_seconds` in `calls.jsonl` lists the seconds from your last word to the first sound of each reply, and `seconds` under `actions` how long each lookup took. If only lookups are slow, the time is spent in your agent.
-
-**Can I use my own WhatsApp account for the assistant?**
-No. WhatsApp cannot call itself, so the assistant needs its own account and number.
-
-**Does it work with the WhatsApp Business API or Twilio?**
-It needs neither. It links to a normal WhatsApp account as a linked device, like WhatsApp Web.
-
-**Can it call other people?**
-No. It only calls and answers the number in `config.json`, on purpose.
 
 **How long can a call last?**
 After 14 minutes the assistant wraps up, and at 15:30 it hangs up. It also ends a call after about three minutes of silence. The limits are constants at the top of `bridge.py`.
 
 **Can I use local models instead of Gemini?**
-Not with this project. [AgentCaller](https://github.com/rotsch-repos/AgentCaller) is also based on meowcaller and connects your own speech recognition, language model and speech synthesis.
+No, but [AgentCaller](https://github.com/rotsch-repos/AgentCaller) can.
 
 **WhatsApp reports an outdated client. What now?**
 Update the two libraries and rebuild: `go get github.com/purpshell/meowcaller@latest github.com/polymorfa/hypermeow@latest && go mod tidy && go build -o agent-phone-cli .`
@@ -202,7 +189,7 @@ go vet ./... && go test ./...
 .venv/bin/python -m unittest
 ```
 
-Bug reports and pull requests are welcome. Never include real phone numbers, transcripts or your `whatsapp.db`.
+[Bug reports](https://github.com/LukasMRiedl/agent-phone-cli/issues) and pull requests are welcome. Never include real phone numbers, transcripts or your `whatsapp.db`.
 
 ## Credits
 
