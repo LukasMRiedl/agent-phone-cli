@@ -21,7 +21,7 @@ Works with [Hermes Agent](https://hermes-agent.nousresearch.com/), Claude Code a
 - **Self-hosted.** No Twilio, no SIP, no WhatsApp Business API.
 
 > [!WARNING]
-> This uses an unofficial WhatsApp client and is not affiliated with WhatsApp, Meta or Google. Automating a WhatsApp account can violate the terms of service, and **the account can be banned**. Use a separate number for the assistant, and only call yourself.
+> This uses an unofficial WhatsApp client and is not affiliated with WhatsApp, Meta or Google. Automating a WhatsApp account can violate the terms of service. Use a separate number for the assistant, and only call yourself.
 
 ## How it works
 
